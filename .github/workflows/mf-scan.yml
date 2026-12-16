@@ -1,0 +1,23 @@
+name: mother-fetus-scan
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch: {}
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pandas requests
+      - uses: actions/cache@v4
+        with:
+          path: mf_state.json
+          key: mfstate-${{ github.run_id }}
+          restore-keys: mfstate-
+      - run: python mf_scanner.py
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}

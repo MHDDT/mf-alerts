@@ -3,15 +3,19 @@
 Mother & Fetus alert scanner.
 
 Alert fires when, on the LAST CLOSED candle of a timeframe:
-    mother = candle[-3]
-    fetus  = candle[-2]  -> completely inside mother (high < mother high, low > mother low)
+    mother = candle[-2]
+    fetus  = candle[-1]  -> completely inside mother (high < mother high, low > mother low)
                             and (optional, default ON) same colour as mother (doji allowed)
-    next   = candle[-1]  -> same colour as the mother      <-- the alert trigger
+
+The alert is sent as soon as the fetus candle has closed. Direction follows the mother's colour.
 
 Data: Yahoo Finance chart API (free, no key). 4h is built from 1h candles.
 Metals: COMEX futures (GC=F, SI=F) first, then spot (XAUUSD=X, XAGUSD=X) if futures fail.
 Alerts: Telegram. TG_TOKEN and TG_CHAT are required.
 Run every 15 minutes, or run `python mf_scanner.py --loop` on an always-on machine.
+
+Run number: on GitHub Actions the message shows GITHUB_RUN_NUMBER automatically.
+In --loop mode it shows a local scan counter instead.
 """
 
 from __future__ import annotations
@@ -146,17 +150,20 @@ def closed_only(df: pd.DataFrame, seconds: int, now: pd.Timestamp | None = None)
 
 
 def detect(df: pd.DataFrame, need_fetus_colour: bool = True) -> dict[str, Any] | None:
-    """Return info about the pattern on the last three CLOSED candles, or None."""
-    if len(df) < 3:
+    """Return info about the pattern on the last two CLOSED candles, or None.
+
+    mother = df[-2], fetus = df[-1] (the last closed candle).
+    """
+    if len(df) < 2:
         return None
-    mother, fetus, trigger = df.iloc[-3], df.iloc[-2], df.iloc[-1]
+    mother, fetus = df.iloc[-2], df.iloc[-1]
+    if not (fetus.high < mother.high and fetus.low > mother.low):
+        return None
     for direction in ("bearish", "bullish"):
         up = direction == "bullish"
         mother_ok = mother.close > mother.open if up else mother.close < mother.open
         fetus_colour = fetus.close >= fetus.open if up else fetus.close <= fetus.open
-        trigger_ok = trigger.close > trigger.open if up else trigger.close < trigger.open
-        inside = fetus.high < mother.high and fetus.low > mother.low
-        if mother_ok and inside and trigger_ok and (fetus_colour or not need_fetus_colour):
+        if mother_ok and (fetus_colour or not need_fetus_colour):
             return {
                 "dir": direction,
                 "mother_high": mother.high,
@@ -165,8 +172,8 @@ def detect(df: pd.DataFrame, need_fetus_colour: bool = True) -> dict[str, Any] |
                 "fetus_low": fetus.low,
                 "fetus_mid": (fetus.high + fetus.low) / 2,
                 "mother_mid": (mother.high + mother.low) / 2,
-                "time": df.index[-1],
-                "close": trigger.close,
+                "time": df.index[-1],  # the fetus candle
+                "close": fetus.close,
             }
     return None
 
@@ -177,6 +184,12 @@ def load_state() -> dict[str, str]:
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+def default_run_label() -> str:
+    """GitHub Actions run number if available, otherwise empty."""
+    number = os.environ.get("GITHUB_RUN_NUMBER", "").strip()
+    return f"#{number}" if number else ""
 
 
 def telegram_credentials() -> tuple[str, str]:
@@ -218,7 +231,7 @@ def send_telegram(text: str, token: str, chat: str) -> None:
         raise RuntimeError(f"Telegram rejected the message: {payload.get('description', body[:200])}")
 
 
-def scan(args: argparse.Namespace) -> int:
+def scan(args: argparse.Namespace, run_label: str = "") -> int:
     try:
         token, chat = telegram_credentials()
     except RuntimeError as exc:
@@ -265,13 +278,15 @@ def scan(args: argparse.Namespace) -> int:
 
             hits += 1
             side = "SELL side (red mother)" if pattern["dir"] == "bearish" else "BUY side (green mother)"
+            run_line = f"run: {run_label}\n" if run_label else ""
             message = (
-                f"MOTHER-FETUS: {name} {timeframe} - candle after fetus closed {pattern['dir']} like the mother\n"
+                f"MOTHER-FETUS: {name} {timeframe} - fetus closed inside {pattern['dir']} mother\n"
                 f"{side}\n"
                 f"mother {pattern['mother_low']:.5g}-{pattern['mother_high']:.5g} | "
                 f"mother 50%: {pattern['mother_mid']:.5g} | fetus 50%: {pattern['fetus_mid']:.5g}\n"
-                f"close: {pattern['close']:.5g} | source: {ticker}\n"
-                f"candle closed (UTC): {stamp}"
+                f"fetus close: {pattern['close']:.5g} | source: {ticker}\n"
+                f"fetus candle (UTC): {stamp}\n"
+                f"{run_line}".rstrip("\n")
             )
             print(message, flush=True)
             try:
@@ -311,15 +326,18 @@ def selftest() -> int:
     def frame(rows: list[tuple[float, float, float, float]]) -> pd.DataFrame:
         return pd.DataFrame(rows, columns=["open", "high", "low", "close"], index=idx[: len(rows)])
 
-    ok = frame([(10, 10.2, 9.0, 9.1), (9.7, 9.8, 9.5, 9.6), (9.6, 9.6, 8.9, 9.0)])
+    ok = frame([(10, 10.2, 9.0, 9.1), (9.7, 9.8, 9.5, 9.6)])
     assert detect(ok)["dir"] == "bearish"
-    assert detect(frame([(10, 10.2, 9.0, 9.1), (9.7, 9.8, 9.5, 9.6), (9.0, 9.7, 8.9, 9.6)])) is None
-    assert detect(frame([(10, 10.2, 9.0, 9.1), (9.7, 10.3, 9.5, 9.6), (9.6, 9.6, 8.9, 9.0)])) is None
-    g = frame([(10, 10.2, 9.0, 9.1), (9.5, 9.8, 9.4, 9.7), (9.6, 9.6, 8.9, 9.0)])
+    # fetus pokes out of the mother
+    assert detect(frame([(10, 10.2, 9.0, 9.1), (9.7, 10.3, 9.5, 9.6)])) is None
+    # fetus has the wrong colour
+    g = frame([(10, 10.2, 9.0, 9.1), (9.5, 9.8, 9.4, 9.7)])
     assert detect(g) is None and detect(g, need_fetus_colour=False)["dir"] == "bearish"
-    assert detect(frame([(9.1, 10.2, 9.0, 10), (9.6, 9.8, 9.5, 9.7), (9.7, 10.4, 9.7, 10.3)]))["dir"] == "bullish"
-    now = idx[2] + pd.Timedelta(minutes=5)
-    assert len(closed_only(ok, 900, now)) == 2
+    # bullish
+    assert detect(frame([(9.1, 10.2, 9.0, 10), (9.6, 9.8, 9.5, 9.7)]))["dir"] == "bullish"
+    # still-forming candle is dropped
+    now = idx[1] + pd.Timedelta(minutes=5)
+    assert len(closed_only(ok, 900, now)) == 1
     assert tickers_for("GOLD") == ("GC=F", "XAUUSD=X")
     print("selftest passed")
     return 0
@@ -346,7 +364,9 @@ def main() -> int:
         try:
             token, chat = telegram_credentials()
             now = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC")
-            send_telegram(f"MF scanner test OK ({now})", token, chat)
+            label = default_run_label()
+            suffix = f" run {label}" if label else ""
+            send_telegram(f"MF scanner test OK ({now}){suffix}", token, chat)
         except Exception as exc:  # noqa: BLE001 - report any delivery problem
             print(f"[telegram-error] {exc}", file=sys.stderr)
             return 1
@@ -359,15 +379,17 @@ def main() -> int:
         except RuntimeError as exc:
             print(f"[config] {exc}", file=sys.stderr)
             return 2
+        counter = 0
         while True:
+            counter += 1
             try:
-                scan(args)
+                scan(args, f"loop #{counter}")
             except Exception as exc:  # noqa: BLE001 - keep the daemon alive
                 print(f"[scan-error] {exc}", file=sys.stderr)
             now = time.time()
             time.sleep((900 - now % 900) + 20)
 
-    return scan(args)
+    return scan(args, default_run_label())
 
 
 if __name__ == "__main__":
